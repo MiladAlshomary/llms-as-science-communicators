@@ -274,6 +274,57 @@ journalist_clarity_eval_prompt = {
 }
 
 
+prom_journalist_societal_context_eval_prompt = {
+    "strategy_name": "journalist_societal_context_eval_prompt",
+    "instruction": """
+        A good question discusses the societal impact of the research.
+        Societal impact refers to the changes that occur in people, communities, and/or environments outside of academia as a result of the research process or findings. These impacts can include conceptual changes, such as new perspectives on socio-ecological challenges, as well as instrumental and capacity-building changes that lead to longer-term social and environmental impacts over time. Stakeholder engagement plays a significant role in driving these societal impacts.
+
+        An example of a good question would be asking about:
+            - how the research impacts society
+            - real-world application benefits from this research
+            - how the work improves human wellbeing
+            - the negative impact of this research or any risk it carries
+            - ethical concerns emerging from the research
+    """,
+    "inputs" : {
+        "Conversation": "conversation"
+    },
+}
+
+prom_journalist_scientific_context_eval_prompt = {
+    "strategy_name": "journalist_scientific_context_eval_prompt",
+    "instruction": """
+        A good question discusses the scientific context of the research
+
+        Scientific context puts the scientific paper in a proper context with respect to any other research on the same topic, highlighting the novelty.
+
+        An example of a good question would be asking about:
+            - related research on the same topic
+            - how different or novel this research is in comparison to previous work
+            - How does this research help other scientific research progress on this topic
+        
+    """,
+    "inputs" : {
+        "Conversation": "conversation"
+    },
+}
+
+prom_journalist_clarity_eval_prompt = {
+    "strategy_name": "journalist_clarity_eval_prompt",
+    "instruction": """
+        A good question would ask the researcher to clarify complicated concepts
+
+        An example of a good question would be asking:
+            - to clarify complex technical concepts that are left unexplained
+            - to provide examples, analogies, or use descriptive language to understand the work
+            - to provide background information that makes it easy to understand the work
+    """,
+    "inputs" : {
+        "Conversation": "conversation",
+    },
+}
+
 ######################### Press Release Eval Prompts #################################
 
 pr_factuality_eval_prompt = {

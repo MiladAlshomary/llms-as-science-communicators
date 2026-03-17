@@ -22,6 +22,7 @@ from scipy.stats import hmean
 keys = json.load(open('./keys.json'))
 
 eval_client = OpenAI(base_url="http://localhost:9988/v1", api_key="-")
+prometheus_eval_client = OpenAI(base_url="http://localhost:9989/v1", api_key="-")
 openai_eval_client = OpenAI(api_key=keys['OPENAI_API_KEY'])
 anthro_eval_client = OpenAI(base_url="https://api.anthropic.com/v1/", api_key=keys['ANTHRO-API-KEY'])
 
@@ -108,7 +109,7 @@ def evaluate_communicative_quality(dataset, eval_prompt, evaluator_name):
                 ],
                 extra_body={"guided_json": json_schema}
             )
-            score = completion.choices[0].message.reasoning_content
+            score = completion.choices[0].message.content
         try:
             eval_scores.append(json.loads(score))           
         except openai.BadRequestError as e:
@@ -131,6 +132,9 @@ def evaluate_conv_questions(dataset, eval_prompt, evaluator_name):
     for row in tqdm(dataset):
         journalist_utters = [x['content'] for x in row['generated_conversation'] if x['role'] == 'assistant' ]
         all_questions = extract_questions('\n\n'.join(journalist_utters))
+        if(all_questions == []):
+            eval_scores.append({'reasons': {'good_questions': [], 'all_questions': all_questions}, 'score':0})
+            continue
         instruction = '{}\n\n{}'.format(eval_prompt['instruction'], "Questions:\n\n{}".format("\n".join(all_questions)))
         #print(instruction)
         if 'gpt' in evaluator_name:        
@@ -144,7 +148,7 @@ def evaluate_conv_questions(dataset, eval_prompt, evaluator_name):
                 ],
                 response_format={"type": "json_schema", "json_schema": {"name": eval_prompt['strategy_name'], "schema": to_strict_json_schema(JournalistEval)}},
             )
-            score = completion.choices[0].message.content
+            res = completion.choices[0].message.content
         else:
             completion = eval_client.chat.completions.create(
                 model=evaluator_name,
@@ -154,11 +158,14 @@ def evaluate_conv_questions(dataset, eval_prompt, evaluator_name):
                         "content": instruction,
                     }
                 ],
-                extra_body={"guided_json": to_strict_json_schema(JournalistEval)}
+                response_format={"type": "json_schema", "json_schema": {"name": eval_prompt['strategy_name'], "schema": to_strict_json_schema(JournalistEval)}},
             )
-            res = completion.choices[0].message.reasoning_content
+            res = completion.choices[0].message.content
         try:
+            # remove any thinking tokens
+            res = re.sub(r"<think>.*?</think>", "", res, flags=re.DOTALL).strip()
             good_questions = json.loads(res)['high_quality_questions']
+            good_questions = [q if isinstance(q, str) else str(q) for q in good_questions]
             score = float(len(good_questions))/float(len(all_questions)) #score is percentage of questions
             #print(score)
             eval_scores.append({'reasons': {'good_questions': good_questions, 'all_questions': all_questions}, 'score':score})           
@@ -170,34 +177,144 @@ def evaluate_conv_questions(dataset, eval_prompt, evaluator_name):
             eval_scores.append({'reasons': {'good_questions': [], 'all_questions': all_questions}, 'score':0})
         except Exception as e:
             print(f"Unexpected error: {e}")  # Catch any other unexpected errors
+            print(res)
+            print(all_questions)
             eval_scores.append({'reasons': {'good_questions': [], 'all_questions': all_questions}, 'score':0})
 
     dataset = dataset.add_column('{}_scoring_parsed'.format(eval_prompt['strategy_name']), eval_scores)
     return dataset
-    
+
+
+PROMETHEUS_QUESTION_TEMPLATE = """\
+###Task Description:
+A criterion describing a type of high-quality interview question and a single question to evaluate are given.
+1. Write brief feedback assessing whether the question meets the criterion, strictly based on the score rubric below.
+2. After writing feedback, write a score that is an integer between 1 and 3. You should refer to the score rubric.
+3. The output format must look as follows: "Feedback: (write feedback) [RESULT] (1, 2, or 3)"
+4. Do not generate any other opening, closing, or explanations.
+
+###Criterion:
+{criterion}
+
+###Score Rubric:
+Score 1: The question does not relate to the criterion at all.
+Score 2: The question partially relates to the criterion.
+Score 3: The question clearly and directly relates to the criterion.
+
+###Question to evaluate:
+{question}
+
+###Feedback:"""
+
+
+def evaluate_conv_questions_prometheus(dataset, eval_prompt, evaluator_name, quality_threshold=2):
+    """
+    Mirrors evaluate_conv_questions but uses a Prometheus LM judge.
+
+    Each question extracted from the journalist's utterances is scored individually
+    on a 1-3 scale against the criterion in eval_prompt['instruction'].
+    A question is considered high-quality if its score >= quality_threshold (default 2).
+    The final score per row is len(good_questions) / len(all_questions).
+    """
+    eval_scores = []
+    for row in tqdm(dataset):
+        journalist_utters = [x['content'] for x in row['generated_conversation'] if x['role'] == 'assistant']
+        all_questions = extract_questions('\n\n'.join(journalist_utters))
+        if not all_questions:
+            eval_scores.append({'reasons': {'good_questions': [], 'all_questions': []}, 'score': 0})
+            continue
+
+        good_questions = []
+        for question in all_questions:
+            prompt = PROMETHEUS_QUESTION_TEMPLATE.format(
+                criterion=eval_prompt['instruction'].strip(),
+                question=question,
+            )
+            try:
+                completion = prometheus_eval_client.chat.completions.create(
+                    model=evaluator_name,
+                    messages=[{"role": "user", "content": prompt}],
+                )
+                #print(prompt)
+                output = completion.choices[0].message.content
+                match = re.search(r'\[RESULT\]\s*(\d+)', output)
+                if match and int(match.group(1)) >= quality_threshold:
+                    good_questions.append((question, output))
+            except OpenAIError as e:
+                print(f"OpenAI API Error on question '{question}': {e}")
+            except Exception as e:
+                print(f"Unexpected error on question '{question}': {e}")
+
+        score = float(len(good_questions)) / float(len(all_questions))
+        eval_scores.append({'reasons': {'good_questions': good_questions, 'all_questions': all_questions}, 'score': score})
+
+    dataset = dataset.add_column('{}_scoring_parsed'.format(eval_prompt['strategy_name']), eval_scores)
+    return dataset
+
+
 def get_llm_avg_scores(llm_eval, prompts_to_eval):
     scoring_matrix = np.array([[item['{}_scoring_parsed'.format(prompt['strategy_name'])]['score'] for prompt in prompts_to_eval if '{}_scoring_parsed'.format(prompt['strategy_name']) in item]
                      for item in llm_eval]).astype(float)
     
+    # for k in [0,3,4,5]:
+    #     for prompt in prompts_to_eval:
+    #         print('clarity:', len(llm_eval[k]['{}_scoring_parsed'.format(prompt['strategy_name'])]['reasons']['all_questions']), 
+    #               len(llm_eval[k]['{}_scoring_parsed'.format(prompt['strategy_name'])]['reasons']['good_questions']))
+    #     print('=====')
     scoring_matrix[scoring_matrix == None] = 0.00
     avg_scoring = np.mean(scoring_matrix, axis=0).astype(float)
     avg_scoring = np.around(avg_scoring, 2)
     return list(avg_scoring) + [round(hmean(avg_scoring), 2)]
 
 
-def llm_based_evaluation(prompts_to_eval, datasets_to_eval, force_generation=False, evaluator_name="deepseek-ai/DeepSeek-R1-Distill-Qwen-14B", eval_conv_questions=False):
-    
+def load_dataset(ds_or_path, split=None):
+    """Load a dataset from disk, HuggingFace Hub, or return as-is if already loaded.
+
+    Parameters:
+        ds_or_path: A datasets.Dataset, a local disk path (str), or a HuggingFace dataset id (str).
+        split: Optional split name (e.g. 'train') when loading from HuggingFace Hub.
+    """
+    if isinstance(ds_or_path, datasets.Dataset):
+        return ds_or_path
+    if isinstance(ds_or_path, str):
+        if os.path.isdir(ds_or_path):
+            return datasets.load_from_disk(ds_or_path)
+        else:
+            return datasets.load_dataset(ds_or_path, split=split)
+    raise ValueError(f"Cannot load dataset from {ds_or_path!r}")
+
+
+def llm_based_evaluation(prompts_to_eval, datasets_to_eval, force_generation=False, evaluator_name="deepseek-ai/DeepSeek-R1-Distill-Qwen-14B", eval_conv_questions=False, hf_split=None, use_prometheus=False):
+    """
+    Parameters:
+        datasets_to_eval: dict mapping name -> (ds_or_path, save_path)
+            ds_or_path can be:
+              - a datasets.Dataset object
+              - a local disk path string (loaded with load_from_disk)
+              - a HuggingFace Hub dataset id string (loaded with load_dataset)
+        hf_split: split to use when loading from HuggingFace Hub (e.g. 'train').
+        use_prometheus: if True and eval_conv_questions is True, use evaluate_conv_questions_prometheus
+            (Prometheus LM judge) instead of the default JSON-structured judge.
+            Results are saved under ds_journalist_eval_prometheus/ to avoid conflicts.
+    """
     llm_eval_results = {}
     for name, ds_nd_path in datasets_to_eval.items():
-        ds = ds_nd_path[0]
+        ds = load_dataset(ds_nd_path[0], split=hf_split)
         ds_path = ds_nd_path[1]
-        ds_path = ds_path + '/ds_eval/' + evaluator_name.split('/')[0] if eval_conv_questions == False else ds_path + '/ds_journalist_eval/' + evaluator_name.split('/')[0]
+        if not eval_conv_questions:
+            ds_path = ds_path + '/ds_eval/' + evaluator_name.split('/')[0]
+        elif use_prometheus:
+            ds_path = ds_path + '/ds_journalist_eval_prometheus/' + evaluator_name.split('/')[0]
+        else:
+            ds_path = ds_path + '/ds_journalist_eval/' + evaluator_name.split('/')[0]
         if os.path.exists(ds_path) and not force_generation:
-            print('Loading {} from already saved file'.format(ds_path.split('/')[-1]))
+            print('Loading {} from already saved file'.format(ds_path))
             llm_eval_results[name] = datasets.load_from_disk(ds_path)
         else:
             for eval_prompt in prompts_to_eval:
-                if eval_conv_questions:
+                if eval_conv_questions and use_prometheus:
+                    ds = evaluate_conv_questions_prometheus(ds, eval_prompt, evaluator_name=evaluator_name)
+                elif eval_conv_questions:
                     ds = evaluate_conv_questions(ds, eval_prompt, evaluator_name=evaluator_name)
                 else:
                     ds = evaluate_communicative_quality(ds, eval_prompt, evaluator_name=evaluator_name)
@@ -205,9 +322,9 @@ def llm_based_evaluation(prompts_to_eval, datasets_to_eval, force_generation=Fal
             llm_eval_results[name] = ds
             ds.save_to_disk(ds_path)
 
-    print(tabulate(
-        [[name] + get_llm_avg_scores(res, prompts_to_eval) for name, res in llm_eval_results.items()],
-        headers=['#'] + [p['strategy_name'] for p in prompts_to_eval] + ['Avg']
-    ))
+    # print(tabulate(
+    #     [[name] + get_llm_avg_scores(res, prompts_to_eval) for name, res in llm_eval_results.items()],
+    #     headers=['#'] + [p['strategy_name'] for p in prompts_to_eval] + ['Avg']
+    # ))
 
     return llm_eval_results
