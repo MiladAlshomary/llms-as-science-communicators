@@ -144,11 +144,11 @@ def generate_journalist_preference_data(row: Dict[str, Any], evaluator_model: st
             "answer_quality": None
         }
 
-    if 'is_vague' in row and 'complex_aspects' in row:
-        print("Found existing evaluation fields. Skipping evaluation.")
+    if 'answer_quality' in row:
+        #print("Found existing evaluation fields. Skipping evaluation.")
         last_answer_eval = {
-            'is_vague': row['is_vague'],
-            'complex_aspects': row['complex_aspects']
+            'is_vague': row['answer_quality']['is_vague'],
+            'complex_aspects': row['answer_quality']['complex_aspects']
         }
     else:
         try:
@@ -175,10 +175,10 @@ def generate_journalist_preference_data(row: Dict[str, Any], evaluator_model: st
             return { "chosen": None, "rejected": None, "answer_quality": None }
 
     # 2. If the answer is vague or has complex parts, generate preference pair
-    if last_answer_eval['is_vague'] == BinaryDecision.Yes or last_answer_eval['complex_aspects']:
-        print("Last answer is vague or complex. Generating preference pair for clarification...")
-    else:
-        print("Last answer is clear. Generating preference pair for societal impact.")
+    # if last_answer_eval['is_vague'] == BinaryDecision.Yes or last_answer_eval['complex_aspects']:
+    #     print("Last answer is vague or complex. Generating preference pair for clarification...")
+    # else:
+    #     print("Last answer is clear. Generating preference pair for societal impact.")
 
     result = generate_questions(paper, conversation_history, last_answer_eval, generator_model)
     return {
@@ -190,7 +190,8 @@ def generate_journalist_preference_data(row: Dict[str, Any], evaluator_model: st
 
 def main(args):
 
-    dataset = datasets.load_dataset(args.dataset_name, split=args.dataset_split).select(range(args.num_samples))
+    #dataset = datasets.load_dataset(args.dataset_name, split=args.dataset_split).select(range(args.num_samples))
+    dataset = datasets.load_from_disk(args.dataset_name) # This to load the dpo dataset and augmented with qwen answers
     dataset = dataset.map(lambda row: generate_journalist_preference_data(row, args.evaluator_model,
                                             args.generator_model))
     dataset = dataset.filter(lambda row: row['chosen'] is not None)

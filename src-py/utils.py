@@ -10,13 +10,15 @@ from openai import OpenAI
 from transformers import pipeline, TextStreamer
 import torch
 from transformers import BitsAndBytesConfig
-from rouge_score import rouge_scorer
-from evaluate import load
-bertscore = load("bertscore")
+#from rouge_score import rouge_scorer
+#from evaluate import load
+#bertscore = load("bertscore")
 import numpy as np
 import nltk
 from tqdm import tqdm
 from scipy import stats
+import tiktoken
+
 
 from transformers import AutoTokenizer, AutoModelForCausalLM, TrainingArguments, Trainer
 from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
@@ -27,6 +29,7 @@ q=BitsAndBytesConfig(load_in_8bit=True)
 
 #need to set openAI key here
 client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+gpt_tokenizer = tiktoken.encoding_for_model("gpt-4o-mini")
 
 def count_tokens(tokenizer, text):
         """Helper function to count tokens in text."""
@@ -277,7 +280,6 @@ def generate_press_release(dataset, gen_pipeline, instruction, paper_text_clm='p
             "{}\n\n[PAPER]:{}\n\n[CONVERSATION]:{}".format(instruction, row[paper_text_clm], row[conv_clm]) for row in dataset
         ]
 
-    print(prompts[0])
     responses = gen_pipeline(
         prompts,
         temperature=0.7,
@@ -292,9 +294,9 @@ def generate_press_release(dataset, gen_pipeline, instruction, paper_text_clm='p
     
 def construct_full_dialogue(dataset, journalist_pipeline, researcher_pipeline, paper_title_clm='paper_title', paper_text_clm='paper_text', max_rounds=5, max_input_tokens=1500, max_journalist_turn_tokens=200, max_researcher_turn_tokens=500, journalist_prompt="You are a helpful and knowledgeable journalist asking questions about a scientific paper.", researcher_prompt = "You are a helpful and expert researcher answering questions about your scientific paper."):
 
-    terminators = [
-        journalist_pipeline.tokenizer.eos_token_id,
-    ]
+    # terminators = [
+    #     journalist_pipeline.tokenizer.eos_token_id,
+    # ]
     
     def generate_response(pipe, messages, batch_size=1, max_new_tokens=100):
         prompts = [pipe.tokenizer.apply_chat_template(m, tokenize=False, add_generation_prompt=True) for m in messages]
@@ -304,7 +306,7 @@ def construct_full_dialogue(dataset, journalist_pipeline, researcher_pipeline, p
         responses = pipe(
             prompts,
             max_new_tokens=max_new_tokens,
-            eos_token_id= terminators,
+            #eos_token_id= terminators,
             temperature=0.7,
             top_p=0.9,
             min_new_tokens=10,
@@ -313,17 +315,34 @@ def construct_full_dialogue(dataset, journalist_pipeline, researcher_pipeline, p
         )
         responses = [r[0]['generated_text'][len(prompts[i]):].strip() for i, r in enumerate(responses)]
         responses = [extract_complete_paragraphs(r) for r in responses]
+        # for r in responses:
+        #     print(r)
+        #     print('========')
+        # print('----')
+
+        return responses
+
+    def generate_response_through_api(model, prompts, batch_size=1, max_new_tokens=100):
+        responses = []
+        for prompt in prompts:
+            completion = client.chat.completions.create(model=model, messages= prompt, max_tokens=max_new_tokens)
+            responses.append(completion.choices[0].message.content)
 
         return responses
 
     # Take the first message about the system
     # We maintain two lists to address the role alteration
-    journalist_generated_conversations = [[{"content": journalist_prompt, "role": "system"}] + [{'role': 'user', 'content': "[PAPER-TITLE]\n{}\n[PAPER]\n{}".format(row[paper_title_clm], truncate_text(journalist_pipeline.tokenizer, row[paper_text_clm], max_input_tokens))}] for row in dataset]
-    researcher_generated_conversations = [[{"content": researcher_prompt, "role": "system"}] + [{'role': 'user', 'content': "[PAPER-TITLE]\n{}\n[PAPER]\n{}".format(row[paper_title_clm], truncate_text(journalist_pipeline.tokenizer, row[paper_text_clm], max_input_tokens))}] for row in dataset]
+    journalist_tokenizer = journalist_pipeline.tokenizer if hasattr(journalist_pipeline, 'tokenizer') else gpt_tokenizer
+    journalist_generated_conversations = [[{"content": journalist_prompt, "role": "system"}] + [{'role': 'user', 'content': "[PAPER-TITLE]\n{}\n[PAPER]\n{}".format(row[paper_title_clm], truncate_text(journalist_tokenizer, row[paper_text_clm], max_input_tokens))}] for row in dataset]
+    
+    researcher_generated_conversations = [[{"content": researcher_prompt, "role": "system"}] + [{'role': 'user', 'content': "[PAPER-TITLE]\n{}\n[PAPER]\n{}".format(row[paper_title_clm], truncate_text(researcher_pipeline.tokenizer, row[paper_text_clm], max_input_tokens))}] for row in dataset]
  
     for i in tqdm(range(max_rounds)):
         #journalist response
-        responses = generate_response(journalist_pipeline, journalist_generated_conversations, max_new_tokens=max_journalist_turn_tokens)
+        if journalist_pipeline  == 'gpt-4o-mini':
+            responses = generate_response_through_api(journalist_pipeline, journalist_generated_conversations, max_new_tokens=max_journalist_turn_tokens)
+        else:
+            responses = generate_response(journalist_pipeline, journalist_generated_conversations, max_new_tokens=max_journalist_turn_tokens)
         #print(responses)
         journalist_generated_conversations = [conv[0] + [{'content': conv[1], "role":"assistant"}] for conv in zip(journalist_generated_conversations, responses)]
         researcher_generated_conversations = [conv[0] + [{'content': conv[1], "role":"user"}] for conv in zip(researcher_generated_conversations, responses)]
@@ -335,7 +354,7 @@ def construct_full_dialogue(dataset, journalist_pipeline, researcher_pipeline, p
         researcher_generated_conversations = [conv[0] + [{'content': conv[1], "role":"assistant"}] for conv in zip(researcher_generated_conversations, responses)]
 
     dataset = dataset.add_column('generated_conversation', journalist_generated_conversations)
-    dataset = dataset.map(lambda row: {'conversation': '\n\n'.join(['{}: {}'.format('Journalist', x['content'].replace('Researcher: ', '').replace('Journalist: ', '')) if x['role'] == 'assistant' else '{}: {}'.format('Researcher', x['content']) for x in row['generated_conversation'][2:]])})
+    dataset = dataset.map(lambda row: {'conversation': '--\n\n'.join(['{}: {}'.format('Journalist', x['content'].replace('Researcher: ', '').replace('Journalist: ', '')) if x['role'] == 'assistant' else '{}: {}'.format('Researcher', x['content'].replace('Researcher: ', '').replace('Journalist: ', '')) for x in row['generated_conversation'][2:]])})
     
     return dataset
 

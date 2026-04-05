@@ -22,7 +22,7 @@ from scipy.stats import hmean
 keys = json.load(open('./keys.json'))
 
 eval_client = OpenAI(base_url="http://localhost:9988/v1", api_key="-")
-prometheus_eval_client = OpenAI(base_url="http://localhost:9989/v1", api_key="-")
+prometheus_eval_client = OpenAI(base_url="http://localhost:8005/v1", api_key="-")
 openai_eval_client = OpenAI(api_key=keys['OPENAI_API_KEY'])
 anthro_eval_client = OpenAI(base_url="https://api.anthropic.com/v1/", api_key=keys['ANTHRO-API-KEY'])
 
@@ -234,6 +234,7 @@ def evaluate_conv_questions_prometheus(dataset, eval_prompt, evaluator_name, qua
                 completion = prometheus_eval_client.chat.completions.create(
                     model=evaluator_name,
                     messages=[{"role": "user", "content": prompt}],
+                    max_tokens=256
                 )
                 #print(prompt)
                 output = completion.choices[0].message.content
@@ -247,6 +248,85 @@ def evaluate_conv_questions_prometheus(dataset, eval_prompt, evaluator_name, qua
 
         score = float(len(good_questions)) / float(len(all_questions))
         eval_scores.append({'reasons': {'good_questions': good_questions, 'all_questions': all_questions}, 'score': score})
+
+    dataset = dataset.add_column('{}_scoring_parsed'.format(eval_prompt['strategy_name']), eval_scores)
+    return dataset
+
+
+def evaluate_conv_questions_local_prometheus(dataset, eval_prompt, model_name_or_path="prometheus-eval/prometheus-7b-v2.0", quality_threshold=2, batch_size=8):
+    """
+    Same logic as evaluate_conv_questions_prometheus but loads the model locally
+    using HuggingFace transformers instead of calling an API.
+    Questions are batched for faster inference.
+    """
+    from transformers import AutoTokenizer, AutoModelForCausalLM
+    import torch
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
+    tokenizer.padding_side = "left"  # required for correct batch generation
+    model = AutoModelForCausalLM.from_pretrained(
+        model_name_or_path,
+        torch_dtype=torch.bfloat16,
+        device_map="auto",
+    )
+    model.eval()
+
+    criterion = eval_prompt['instruction'].strip()
+
+    # Collect all (row_idx, question) pairs and build prompts
+    row_questions = []  # list of (row_idx, question)
+    all_questions_per_row = []
+    for row_idx, row in enumerate(dataset):
+        journalist_utters = [x['content'] for x in row['generated_conversation'] if x['role'] == 'assistant']
+        questions = extract_questions('\n\n'.join(journalist_utters))
+        all_questions_per_row.append(questions)
+        for q in questions:
+            row_questions.append((row_idx, q))
+
+    # Build prompts for all questions
+    prompts = [
+        PROMETHEUS_QUESTION_TEMPLATE.format(criterion=criterion, question=q)
+        for _, q in row_questions
+    ]
+
+    # Run batched inference
+    outputs = []
+    for i in tqdm(range(0, len(prompts), batch_size), desc="Batched inference"):
+        batch_prompts = prompts[i:i + batch_size]
+        inputs = tokenizer(batch_prompts, return_tensors="pt", padding=True, truncation=True).to(model.device)
+        prompt_lengths = inputs['input_ids'].shape[1]
+        try:
+            with torch.no_grad():
+                output_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=256,
+                    do_sample=False,
+                    pad_token_id=tokenizer.eos_token_id,
+                )
+            for j, seq in enumerate(output_ids):
+                # Each sequence may have different prompt length due to padding,
+                # so decode only newly generated tokens
+                input_len = inputs['input_ids'].shape[1]
+                outputs.append(tokenizer.decode(seq[input_len:], skip_special_tokens=True))
+        except Exception as e:
+            print(f"Unexpected error on batch {i}: {e}")
+            outputs.extend([""] * len(batch_prompts))
+
+    # Aggregate results back per row
+    good_questions_per_row = [[] for _ in range(len(dataset))]
+    for (row_idx, question), output in zip(row_questions, outputs):
+        match = re.search(r'\[RESULT\]\s*(\d+)', output)
+        if match and int(match.group(1)) >= quality_threshold:
+            good_questions_per_row[row_idx].append((question, output))
+
+    eval_scores = []
+    for row_idx, all_questions in enumerate(all_questions_per_row):
+        if not all_questions:
+            eval_scores.append({'reasons': {'good_questions': [], 'all_questions': []}, 'score': 0})
+        else:
+            good_questions = good_questions_per_row[row_idx]
+            score = float(len(good_questions)) / float(len(all_questions))
+            eval_scores.append({'reasons': {'good_questions': good_questions, 'all_questions': all_questions}, 'score': score})
 
     dataset = dataset.add_column('{}_scoring_parsed'.format(eval_prompt['strategy_name']), eval_scores)
     return dataset
@@ -307,13 +387,14 @@ def llm_based_evaluation(prompts_to_eval, datasets_to_eval, force_generation=Fal
             ds_path = ds_path + '/ds_journalist_eval_prometheus/' + evaluator_name.split('/')[0]
         else:
             ds_path = ds_path + '/ds_journalist_eval/' + evaluator_name.split('/')[0]
+        
         if os.path.exists(ds_path) and not force_generation:
             print('Loading {} from already saved file'.format(ds_path))
             llm_eval_results[name] = datasets.load_from_disk(ds_path)
         else:
             for eval_prompt in prompts_to_eval:
                 if eval_conv_questions and use_prometheus:
-                    ds = evaluate_conv_questions_prometheus(ds, eval_prompt, evaluator_name=evaluator_name)
+                    ds = evaluate_conv_questions_local_prometheus(ds, eval_prompt, model_name_or_path=evaluator_name)
                 elif eval_conv_questions:
                     ds = evaluate_conv_questions(ds, eval_prompt, evaluator_name=evaluator_name)
                 else:

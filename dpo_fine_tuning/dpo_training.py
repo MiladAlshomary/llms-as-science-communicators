@@ -77,6 +77,7 @@ def train_model(args):
         eval_steps=50,
         logging_steps=10,
         report_to="wandb",
+        fp16=True
     )
 
     trainer = DPOTrainer(

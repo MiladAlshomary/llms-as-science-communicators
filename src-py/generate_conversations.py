@@ -79,22 +79,14 @@ def generate_conversations_interactively(ds, output_path, journalist_base_model_
     
     if journalist_adapter_name == "":
         # journalist_prompt = """
-        #     You are a helpful and knowledgeable journalist asking questions about a scientific paper. 
+        #     You are a helpful and knowledgeable journalist asking questions about a scientific paper.
         #     1. Your questions encourage the researcher to place their paper in a proper societal and scientific context to the greatest possible degree.
         #     2. Your questions focus on topics in the paper that are novel and have unexpected results.
         #     3. Your questions follow up on the researcher's answers, trying to clarify unexplained technical terms in everyday language.
             
-        #     Ask a single new question or a follow-up question on the conversation.
+        #     Ask a single new question or a follow-up question on the conversation. Be concise with your response. 
         # """
-        journalist_prompt = """
-            You are a helpful and knowledgeable journalist asking questions about a scientific paper.
-            1. Your questions encourage the researcher to place their paper in a proper societal and scientific context to the greatest possible degree.
-            2. Your questions focus on topics in the paper that are novel and have unexpected results.
-            3. Your questions follow up on the researcher's answers, trying to clarify unexplained technical terms in everyday language.
-            
-            Ask a single new question or a follow-up question on the conversation. Be concise with your response. 
-        """
-        #journalist_prompt="You are a helpful and knowledgeable journalist asking questions about a scientific paper."
+        journalist_prompt="You are a helpful and knowledgeable journalist asking questions about a scientific paper."
         
     else:
         journalist_prompt="You are a helpful and knowledgeable journalist asking questions about a scientific paper."
@@ -103,10 +95,14 @@ def generate_conversations_interactively(ds, output_path, journalist_base_model_
     print(journalist_prompt)
 
     print('Journalist is {} base with adapter {}'.format(journalist_base_model_name, journalist_adapter_name))
+    if journalist_base_model_name == 'gpt-4o-mini':
+        journalist_pipeline = 'gpt-4o-mini'
+    else:
+        journalist_model, journalist_tokenizer = utils.load_model_with_adapter(journalist_base_model_name, journalist_adapter_name, device_map="cuda:0")
+        journalist_pipeline = pipeline("text-generation", model=journalist_model, tokenizer=journalist_tokenizer, batch_size=12)
+    
     print('Researcher is {} base with adapter {}'.format(researcher_base_model_name, researcher_adapter_name))
-    journalist_model, journalist_tokenizer = utils.load_model_with_adapter(journalist_base_model_name, journalist_adapter_name, device_map="cuda:0")
     researcher_model, researcher_tokenizer = utils.load_model_with_adapter(researcher_base_model_name, researcher_adapter_name, device_map="cuda:1")
-    journalist_pipeline = pipeline("text-generation", model=journalist_model, tokenizer=journalist_tokenizer, batch_size=12)
     researcher_pipeline = pipeline("text-generation", model=researcher_model, tokenizer=researcher_tokenizer, batch_size=12)
 
     resulted_ds = utils.construct_full_dialogue(ds, journalist_pipeline, researcher_pipeline, max_journalist_turn_tokens=200, max_researcher_turn_tokens=500, journalist_prompt=journalist_prompt, researcher_prompt=researcher_prompt, max_rounds=max_rounds)
