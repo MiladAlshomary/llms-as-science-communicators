@@ -20,8 +20,8 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 MODELS_TO_EVAL = [
     'deepseek-ai/DeepSeek-R1-Distill-Qwen-32B',
-    'prometheus-eval/prometheus-7b-v2.0'
-    #'gpt-4o',
+    'prometheus-eval/prometheus-13b-v1.0',
+    'gpt-4o-mini',
 ]
 
 PROMPTS_TO_EVAL = [
@@ -35,6 +35,12 @@ PROM_PROMPTS_TO_EVAL = [
     prompts.prom_journalist_scientific_context_eval_prompt,
     prompts.prom_journalist_societal_context_eval_prompt,
 ]
+
+deepseek_model = 'deepseek-ai/DeepSeek-R1-Distill-Qwen-32B'
+prometheus_model = 'prometheus-eval/prometheus-13b-v1.0'
+gpt = 'gpt-4o-mini'
+
+
 
 DATASET_IDs = [
     'miladalsh/gen-conv-by-gpt-4o-mini-simple',
@@ -86,32 +92,41 @@ def load_hf_datasets():
 
 def average_scores_across_models(all_model_results, prompts_to_eval):
     """
-    Given a dict of {model_name: llm_eval_results}, compute per-dataset scores
-    averaged across all models and print a summary table.
+    Given a dict of {model_name: llm_eval_results}, print one scores table per
+    model and then a final table averaged across all models.
     """
-    # Collect dataset names from the first model's results
+    headers = ['Dataset'] + [p['strategy_name'] for p in prompts_to_eval] + ['Avg (hmean)']
     first_model = list(all_model_results.values())[0]
     dataset_names = list(first_model.keys())
 
+    # Per-model tables
+    for model_name, model_results in all_model_results.items():
+        rows = []
+        for ds_name in dataset_names:
+            if ds_name not in model_results:
+                continue
+            scores = get_llm_avg_scores(model_results[ds_name], prompts_to_eval)
+            per_criterion = np.around(scores[:-1], 2)
+            overall_avg = round(hmean(per_criterion), 2)
+            rows.append([ds_name] + list(per_criterion) + [overall_avg])
+        print(f'\n=== Evaluation scores — {model_name} ===')
+        print(tabulate(rows, headers=headers))
+
+    # Averaged table
     rows = []
     for ds_name in dataset_names:
-        # Get scores for this dataset from each model
         per_model_scores = []
-        for model_name, model_results in all_model_results.items():
+        for model_results in all_model_results.values():
             if ds_name in model_results:
                 scores = get_llm_avg_scores(model_results[ds_name], prompts_to_eval)
-                per_model_scores.append(scores[:-1])  # exclude the harmonic mean column
-
+                per_model_scores.append(scores[:-1])
         if not per_model_scores:
             continue
-
-        avg_scores = np.mean(per_model_scores, axis=0)
-        avg_scores = np.around(avg_scores, 2)
+        avg_scores = np.around(np.mean(per_model_scores, axis=0), 2)
         overall_avg = round(hmean(avg_scores), 2)
         rows.append([ds_name] + list(avg_scores) + [overall_avg])
 
-    headers = ['Dataset'] + [p['strategy_name'] for p in prompts_to_eval] + ['Avg (hmean)']
-    print('\n=== Evaluation scores averaged across models: {} ==='.format(', '.join(MODELS_TO_EVAL)))
+    print('\n=== Evaluation scores averaged across models: {} ==='.format(', '.join(all_model_results.keys())))
     print(tabulate(rows, headers=headers))
 
 
@@ -155,66 +170,111 @@ def run_significance_tests(all_model_results, prompts_to_eval):
     print(tabulate(rows, headers=headers))
 
 
+def _binary_labels_for_row(item, col):
+    """Return (all_questions, binary_labels) for one row and one strategy column.
+
+    good_questions is a list of (question, output) tuples; all_questions is the
+    full list of question strings. A question gets label 1 if it appears as the
+    first element of any good_questions entry.
+    """
+    reasons = item[col]['reasons']
+    all_questions = reasons['all_questions']
+    good_set = {q[0] if isinstance(q, (list, tuple)) else q for q in reasons['good_questions']}
+    labels = [1 if q in good_set else 0 for q in all_questions]
+    return all_questions, labels
+
+
 def compute_inter_annotator_agreement(all_model_results):
     """
-    Compute inter-annotator agreement (Spearman and Pearson correlation)
-    between DeepSeek and Prometheus per dataset and overall.
+    Compute pairwise inter-annotator agreement based on binary question labels.
 
-    Both models use the same strategy_name keys, so scores are matched directly.
+    For each row, extract all_questions and label each 1 (in good_questions) or 0.
+    Agreement is measured with Cohen's kappa and percent agreement per dataset and overall.
     """
-    deepseek_model = 'deepseek-ai/DeepSeek-R1-Distill-Qwen-32B'
-    prometheus_model = 'prometheus-eval/prometheus-7b-v2.0'
+    from itertools import combinations
+    from sklearn.metrics import cohen_kappa_score
 
-    if deepseek_model not in all_model_results or prometheus_model not in all_model_results:
-        print('\nSkipping IAA: both models must be present in results.')
+    present_models = [m for m in [deepseek_model, prometheus_model, gpt] if m in all_model_results]
+    if len(present_models) < 2:
+        print('\nSkipping IAA: at least two models must be present in results.')
         return
 
-    deepseek_results = all_model_results[deepseek_model]
-    prometheus_results = all_model_results[prometheus_model]
-
-    # strategy names are the same for both models
     strategy_names = [p['strategy_name'] for p in PROMPTS_TO_EVAL]
 
-    rows = []
-    all_deepseek_scores = {s: [] for s in strategy_names}
-    all_prometheus_scores = {s: [] for s in strategy_names}
+    # accumulate per-strategy kappa and agreement across all pairs for the final summary
+    pair_kappas = {s: [] for s in strategy_names}
+    pair_agrees = {s: [] for s in strategy_names}
 
-    for ds_name in deepseek_results:
-        if ds_name not in prometheus_results:
-            continue
-        ds_deepseek = deepseek_results[ds_name]
-        ds_prometheus = prometheus_results[ds_name]
-        row = [ds_name]
+    for model_a, model_b in combinations(present_models, 2):
+        results_a = all_model_results[model_a]
+        results_b = all_model_results[model_b]
+        label_a = model_a.split('/')[-1]
+        label_b = model_b.split('/')[-1]
+
+        rows = []
+        all_labels_a = {s: [] for s in strategy_names}
+        all_labels_b = {s: [] for s in strategy_names}
+
+        for ds_name in results_a:
+            if ds_name not in results_b:
+                continue
+            ds_a = results_a[ds_name]
+            ds_b = results_b[ds_name]
+            row = [ds_name]
+            for strategy in strategy_names:
+                col = f'{strategy}_scoring_parsed'
+                try:
+                    labels_a, labels_b = [], []
+                    for item_a, item_b in zip(ds_a, ds_b):
+                        qs_a, la = _binary_labels_for_row(item_a, col)
+                        qs_b, lb = _binary_labels_for_row(item_b, col)
+                        idx_b = {q: i for i, q in enumerate(qs_b)}
+                        idx_a = {q: i for i, q in enumerate(qs_a)}
+                        shared = [q for q in qs_a if q in idx_b]
+                        labels_a.extend([la[idx_a[q]] for q in shared])
+                        labels_b.extend([lb[idx_b[q]] for q in shared])
+                    if not labels_a:
+                        row.append('N/A')
+                        continue
+                    kappa = cohen_kappa_score(labels_a, labels_b)
+                    agree = np.mean(np.array(labels_a) == np.array(labels_b))
+                    row.append(f'k={kappa:.2f} a={agree:.2f}')
+                    all_labels_a[strategy].extend(labels_a)
+                    all_labels_b[strategy].extend(labels_b)
+                except Exception as e:
+                    print(e)
+                    row.append(f'err: {e}')
+            rows.append(row)
+
+        overall_row = ['OVERALL']
         for strategy in strategy_names:
-            col = f'{strategy}_scoring_parsed'
-            try:
-                scores_d = [item[col]['score'] for item in ds_deepseek]
-                scores_p = [item[col]['score'] for item in ds_prometheus]
-                rho, _ = spearmanr(scores_d, scores_p)
-                r, _   = pearsonr(scores_d, scores_p)
-                row.append(f'ρ={rho:.2f} r={r:.2f}')
-                all_deepseek_scores[strategy].extend(scores_d)
-                all_prometheus_scores[strategy].extend(scores_p)
-            except Exception as e:
-                row.append(f'err: {e}')
-        rows.append(row)
+            la = all_labels_a[strategy]
+            lb = all_labels_b[strategy]
+            if la and lb:
+                kappa = cohen_kappa_score(la, lb)
+                agree = np.mean(np.array(la) == np.array(lb))
+                overall_row.append(f'k={kappa:.2f} a={agree:.2f}')
+                pair_kappas[strategy].append(kappa)
+                pair_agrees[strategy].append(agree)
+            else:
+                overall_row.append('N/A')
+        rows.append(overall_row)
 
-    # Overall row across all datasets
-    overall_row = ['OVERALL']
+        headers = ['Dataset'] + strategy_names
+        print(f'\n=== Inter-Annotator Agreement ({label_a} vs {label_b}) ===')
+        print(tabulate(rows, headers=headers))
+
+    # Summary: average kappa and agreement across all annotator pairs per criterion
+    summary_row = ['AVG ACROSS PAIRS']
     for strategy in strategy_names:
-        scores_d = all_deepseek_scores[strategy]
-        scores_p = all_prometheus_scores[strategy]
-        if scores_d and scores_p:
-            rho, _ = spearmanr(scores_d, scores_p)
-            r, _   = pearsonr(scores_d, scores_p)
-            overall_row.append(f'ρ={rho:.2f} r={r:.2f}')
+        ks = pair_kappas[strategy]
+        ag = pair_agrees[strategy]
+        if ks:
+            summary_row.append(f'k={np.mean(ks):.2f} a={np.mean(ag):.2f}')
         else:
-            overall_row.append('N/A')
-    rows.append(overall_row)
-
-    headers = ['Dataset'] + strategy_names
-    print(f'\n=== Inter-Annotator Agreement ({deepseek_model.split("/")[-1]} vs {prometheus_model.split("/")[-1]}) ===')
-    print(tabulate(rows, headers=headers))
+            summary_row.append('N/A')
+    print(f'\n=== Average Agreement Across All Annotator Pairs ===')
+    print(tabulate([summary_row], headers=[''] + strategy_names))
 
 
 def main():
@@ -225,16 +285,16 @@ def main():
     for model in MODELS_TO_EVAL:
         print(f'\n--- Evaluating with model: {model} ---')
         results = llm_based_evaluation(
-            prompts_to_eval= PROM_PROMPTS_TO_EVAL if model == 'prometheus-eval/prometheus-7b-v2.0' else PROMPTS_TO_EVAL,
+            prompts_to_eval= PROM_PROMPTS_TO_EVAL if model.startswith('prometheus') else PROMPTS_TO_EVAL,
             datasets_to_eval=datasets_to_eval,
             force_generation=False,
             evaluator_name=model,
             eval_conv_questions=True,
-            use_prometheus= model == 'prometheus-eval/prometheus-7b-v2.0'
+            use_prometheus= model.startswith('prometheus')
         )
         all_model_results[model] = results
 
-    prompts_used = PROM_PROMPTS_TO_EVAL if model == 'prometheus-eval/prometheus-7b-v2.0' else PROMPTS_TO_EVAL
+    prompts_used = PROM_PROMPTS_TO_EVAL if model.startswith('prometheus') else PROMPTS_TO_EVAL
     average_scores_across_models(all_model_results, prompts_used)
     run_significance_tests(all_model_results, prompts_used)
     compute_inter_annotator_agreement(all_model_results)

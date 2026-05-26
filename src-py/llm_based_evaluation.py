@@ -22,7 +22,7 @@ from scipy.stats import hmean
 keys = json.load(open('./keys.json'))
 
 eval_client = OpenAI(base_url="http://localhost:9988/v1", api_key="-")
-prometheus_eval_client = OpenAI(base_url="http://localhost:8005/v1", api_key="-")
+prometheus_eval_client = OpenAI(base_url="http://localhost:9977/v1", api_key="-")
 openai_eval_client = OpenAI(api_key=keys['OPENAI_API_KEY'])
 anthro_eval_client = OpenAI(base_url="https://api.anthropic.com/v1/", api_key=keys['ANTHRO-API-KEY'])
 
@@ -193,16 +193,20 @@ A criterion describing a type of high-quality interview question and a single qu
 3. The output format must look as follows: "Feedback: (write feedback) [RESULT] (1, 2, or 3)"
 4. Do not generate any other opening, closing, or explanations.
 
-###Criterion:
+###The instruction to evaluate:
 {criterion}
+
+
+###Question to evaluate:
+{question}
+
+###Reference Question (Score 3):
+N/A
 
 ###Score Rubric:
 Score 1: The question does not relate to the criterion at all.
 Score 2: The question partially relates to the criterion.
 Score 3: The question clearly and directly relates to the criterion.
-
-###Question to evaluate:
-{question}
 
 ###Feedback:"""
 
@@ -236,7 +240,6 @@ def evaluate_conv_questions_prometheus(dataset, eval_prompt, evaluator_name, qua
                     messages=[{"role": "user", "content": prompt}],
                     max_tokens=256
                 )
-                #print(prompt)
                 output = completion.choices[0].message.content
                 match = re.search(r'\[RESULT\]\s*(\d+)', output)
                 if match and int(match.group(1)) >= quality_threshold:
@@ -253,7 +256,7 @@ def evaluate_conv_questions_prometheus(dataset, eval_prompt, evaluator_name, qua
     return dataset
 
 
-def evaluate_conv_questions_local_prometheus(dataset, eval_prompt, model_name_or_path="prometheus-eval/prometheus-7b-v2.0", quality_threshold=2, batch_size=8):
+def evaluate_conv_questions_local_prometheus(dataset, eval_prompt, model_name_or_path="prometheus-eval/prometheus-7b-v2.0", quality_threshold=2, batch_size=16):
     """
     Same logic as evaluate_conv_questions_prometheus but loads the model locally
     using HuggingFace transformers instead of calling an API.
@@ -262,7 +265,9 @@ def evaluate_conv_questions_local_prometheus(dataset, eval_prompt, model_name_or
     from transformers import AutoTokenizer, AutoModelForCausalLM
     import torch
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
+    tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, use_fast=False)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"  # required for correct batch generation
     model = AutoModelForCausalLM.from_pretrained(
         model_name_or_path,
@@ -288,7 +293,6 @@ def evaluate_conv_questions_local_prometheus(dataset, eval_prompt, model_name_or
         PROMETHEUS_QUESTION_TEMPLATE.format(criterion=criterion, question=q)
         for _, q in row_questions
     ]
-
     # Run batched inference
     outputs = []
     for i in tqdm(range(0, len(prompts), batch_size), desc="Batched inference"):
@@ -300,7 +304,7 @@ def evaluate_conv_questions_local_prometheus(dataset, eval_prompt, model_name_or
                 output_ids = model.generate(
                     **inputs,
                     max_new_tokens=256,
-                    do_sample=False,
+                    do_sample=True,
                     pad_token_id=tokenizer.eos_token_id,
                 )
             for j, seq in enumerate(output_ids):
@@ -308,16 +312,22 @@ def evaluate_conv_questions_local_prometheus(dataset, eval_prompt, model_name_or
                 # so decode only newly generated tokens
                 input_len = inputs['input_ids'].shape[1]
                 outputs.append(tokenizer.decode(seq[input_len:], skip_special_tokens=True))
+                # print(prompts[j])
+                # print('\n')
+                # print(outputs[-1])
         except Exception as e:
             print(f"Unexpected error on batch {i}: {e}")
             outputs.extend([""] * len(batch_prompts))
 
     # Aggregate results back per row
-    good_questions_per_row = [[] for _ in range(len(dataset))]
+    good_questions_per_row  = [[] for _ in range(len(dataset))]
+    all_questions_reasoning = [[] for _ in range(len(dataset))]
     for (row_idx, question), output in zip(row_questions, outputs):
         match = re.search(r'\[RESULT\]\s*(\d+)', output)
         if match and int(match.group(1)) >= quality_threshold:
             good_questions_per_row[row_idx].append((question, output))
+        all_questions_reasoning[row_idx].append(output)
+
 
     eval_scores = []
     for row_idx, all_questions in enumerate(all_questions_per_row):
@@ -325,8 +335,9 @@ def evaluate_conv_questions_local_prometheus(dataset, eval_prompt, model_name_or
             eval_scores.append({'reasons': {'good_questions': [], 'all_questions': []}, 'score': 0})
         else:
             good_questions = good_questions_per_row[row_idx]
+            row_reasoning = all_questions_reasoning[row_idx]
             score = float(len(good_questions)) / float(len(all_questions))
-            eval_scores.append({'reasons': {'good_questions': good_questions, 'all_questions': all_questions}, 'score': score})
+            eval_scores.append({'reasons': {'good_questions': good_questions, 'all_questions': all_questions, 'all_questions_reasoning': row_reasoning}, 'score': score})
 
     dataset = dataset.add_column('{}_scoring_parsed'.format(eval_prompt['strategy_name']), eval_scores)
     return dataset
